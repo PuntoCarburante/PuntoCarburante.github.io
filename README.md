@@ -1,25 +1,45 @@
-# PuntoCarburante
+# ⛽ PuntoCarburante
 
-Sito statico. Il browser legge `public/data/comuni.json` e `public/data/prezzi.json` e calcola il confronto in locale. Lo ZIP include una rilevazione pubblicabile.
+**Dove conviene fare il pieno, in Friuli-Venezia Giulia o in Slovenia?**
 
-Contatti: PuntoCarburante@gmail.com
+PuntoCarburante confronta il costo di un rifornimento tenendo conto dello sconto regionale FVG e, quando i percorsi sono disponibili per entrambi i distributori, del carburante consumato per il viaggio di andata e ritorno.
 
-## GitHub Pages
+**[🚗 Apri PuntoCarburante](https://puntocarburante.github.io/)**
 
-Repository previsto: `PuntoCarburante/puntocarburante.github.io`. Indirizzo dopo la pubblicazione: https://puntocarburante.github.io/.
+![Sito statico](https://img.shields.io/badge/sito-statico-137C68)
+![PWA installabile](https://img.shields.io/badge/PWA-installabile-6C5BC4)
+![GitHub Pages](https://img.shields.io/badge/hosting-GitHub%20Pages-24292F)
 
-- Su GitHub, configurare Pages con **Source → GitHub Actions** e usare `main` come branch predefinito.
-- Il workflow `pubblica.yml` si avvia su push a main, avvio manuale o alle 05:17, 11:17 e 17:17 UTC. Questi orari corrispondono alle 06:17, 12:17 e 18:17 italiane in inverno e un’ora più tardi in estate. GitHub può ritardare le esecuzioni pianificate.
-- Il workflow rigenera i dati, controlla che il JSON sia completo (`scripts/verifica-dati.mjs`) e pubblica `public/`. Se la rigenerazione fallisce il job si ferma e resta online l'ultima pubblicazione riuscita; il `prezzi.json` incluso nel repository si pubblica solo con il primissimo deploy, lanciando a mano il workflow e mettendo la spunta a `primo_deploy`.
-- I percorsi relativi supportano sia un dominio dedicato sia la sottocartella di un project site.
-- Dopo il primo avvio manuale, confrontare `data/prezzi.json` e la data mostrata sul sito pubblico con il log del job. Configurare i tag visite solo con i valori del sito definitivo e aggiornare la relativa informativa.
+## Come si usa
+
+1. **Scegli il comune di residenza** per applicare lo sconto della tua area. Se parti da un altro comune, puoi indicarlo a parte.
+2. **Imposta il rifornimento** scegliendo benzina o gasolio, i litri e il consumo dell’auto.
+3. **Confronta Italia e Slovenia**. Il sito mostra il costo totale, il risparmio stimato e i distributori selezionati. Puoi aprire la destinazione in Google Maps.
+
+Puoi anche inserire un prezzo italiano visto alla pompa. Se manca un distributore italiano associato al prezzo, il confronto considera **solo il carburante per entrambi i Paesi**.
+
+## Come funziona
+
+PuntoCarburante è un sito statico in HTML, CSS e JavaScript. Il browser legge i dati pubblicati con il sito e fa i calcoli sul dispositivo, senza bisogno di un account. Puoi anche installarlo come web app da un browser compatibile.
+
+GitHub Actions è programmato per preparare e pubblicare i dati **tre volte al giorno**. Le fonti sono **Osservaprezzi MIMIT** per l’Italia, **goriva.si** e **GOV.SI** per la Slovenia e **OSRM** per le stime dei tragitti. Nel menu trovi la data di preparazione dei dati del confronto.
+
+> Il risparmio è una stima. Il distributore italiano suggerito è il più conveniente tra quelli confrontati. Pedaggi, vignetta e usura dell’auto restano fuori dal calcolo. Prima di partire, verifica il prezzo alla pompa e il percorso.
 
 ## Avvio locale
 
+Servi la cartella `public/` con un server HTTP locale.
+
 ```sh
 python3 -m http.server 8000 --directory public
-node scripts/aggiorna-dati.mjs --prova
 ```
 
-Lo script richiede Node 20+ e rete. Senza `--prova` scrive il JSON.
-`SPIEGAZIONE.md` conserva le note storiche sulle versioni precedenti.
+Apri `http://localhost:8000`. Per verificare il file dei dati incluso nel repository, esegui `node scripts/verifica-dati.mjs`.
+
+## Contatti
+
+Sono **Thomas**. Ho creato PuntoCarburante per rispondere a una domanda pratica senza cercare i prezzi su più siti e fare i conti a mente ogni volta.
+
+Hai trovato un prezzo o un percorso che non torna? Scrivimi indicando **comune, carburante e distributore**, così posso verificare.
+
+**[✉️ PuntoCarburante@gmail.com](mailto:PuntoCarburante@gmail.com)** · [FAQ, fonti e privacy](https://puntocarburante.github.io/informazioni.html)

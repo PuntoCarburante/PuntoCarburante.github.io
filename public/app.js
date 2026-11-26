@@ -198,12 +198,13 @@ function creaCombo({ inputId, listId, onScegli, onTesto, completo }) {
     }
   }
 
-  function scegli(c) {
+  function scegli(c, daTastiera = false) {
     chiudi();
     onScegli(c);
-    // su telefono la tastiera virtuale resta aperta finché il campo ha il focus
+    // Su telefono la tastiera virtuale resta aperta finché il campo ha il focus
     // e copre proprio le tabelle appena aggiornate: la si chiude subito.
-    if (document.activeElement === input) input.blur();
+    // Da tastiera invece il focus resta nel campo, così Tab prosegue da qui.
+    if (!daTastiera && document.activeElement === input) input.blur();
   }
 
   input.addEventListener("input", () => {
@@ -240,12 +241,12 @@ function creaCombo({ inputId, listId, onScegli, onTesto, completo }) {
     } else if (e.key === "Enter") {
       if (attivo >= 0 && voci[attivo]) {
         e.preventDefault();
-        scegli(voci[attivo]);
+        scegli(voci[attivo], true);
       } else {
         const esatto = cercaEsatto(input.value);
         if (esatto) {
           e.preventDefault();
-          scegli(esatto);
+          scegli(esatto, true);
         }
       }
     } else if (e.key === "Escape") {
@@ -403,7 +404,10 @@ function calcola() {
 
   // ---- Italia: il distributore più conveniente, viaggio compreso.
   // Prezzo scritto a mano > distributore migliore nel raggio > mediana del comune.
-  const candidati = Number.isFinite(stato.prezzoManuale) ? null : sconto !== null ? candidatiItalia(carburante) : null;
+  // Con litri o consumo non validi non c'è un totale da confrontare: nessun
+  // distributore viene consigliato finché i valori non tornano validi.
+  const candidati =
+    valido && !Number.isFinite(stato.prezzoManuale) && sconto !== null ? candidatiItalia(carburante) : null;
   let impiantoIT = null;
   let impiantoIT2 = null;
   if (Number.isFinite(stato.prezzoManuale)) {
@@ -543,7 +547,13 @@ function render() {
     const sconto = stato.area !== null ? SCONTI[stato.area][fuel] + (stato.ibrida ? BONUS_IBRIDA : 0) : null;
     const manuale = fuel === stato.carburante && Number.isFinite(stato.prezzoManuale);
     const baseLocale = manuale ? stato.prezzoManuale : Number.isFinite(loc?.media) ? loc.media : null;
-    const fonteLocale = manuale ? "Prezzo inserito" : loc?.provinciaStima ? mediaProvinciale(loc.provinciaStima) : "";
+    const fonteLocale = manuale
+      ? "Prezzo inserito"
+      : loc?.provinciaStima
+        ? mediaProvinciale(loc.provinciaStima)
+        : Number.isFinite(loc?.media)
+          ? "Mediana comunale"
+          : "";
     const finale = baseLocale !== null && sconto !== null ? Math.max(0, baseLocale - sconto) : null;
     const valoreReg = Number.isFinite(reg?.media) ? reg.media : null;
     const valoreSI = Number.isFinite(si?.[fuel]) ? si[fuel] : null;
@@ -699,15 +709,13 @@ function render() {
   let vincitore = null;
   v.className = "verdict";
 
-  const senzaScelte = !stato.comune && stato.prezzoManuale === null;
-
   if (!Number.isFinite(stato.litri) || !Number.isFinite(stato.consumo) || stato.prezzoManualeErrato) {
     etichetta.textContent = "Controlla i valori";
     valore.textContent = "Correggi i campi evidenziati";
     v.classList.add("verdict--pari");
-  } else if (senzaScelte) {
-    etichetta.textContent = "Per iniziare";
-    valore.textContent = "Scrivi il tuo comune";
+  } else if (!stato.comune) {
+    etichetta.textContent = stato.prezzoManuale !== null ? "Manca il comune" : "Per iniziare";
+    valore.textContent = "Scegli il comune per calcolare lo sconto";
     v.classList.add("verdict--pari");
   } else if (c.totaleIT === null && c.totaleSI === null) {
     const errore = it?.errore || si?.errore;
@@ -739,7 +747,8 @@ function render() {
     v.classList.add("verdict--pari");
   } else {
     const differenza = c.totaleIT - c.totaleSI;
-    const risparmio = it?.provinciaStima && !Number.isFinite(stato.prezzoManuale) ? "Risparmi circa" : "Risparmi";
+    // "circa" solo se il confronto usa davvero un prezzo stimato, non un impianto
+    const risparmio = !c.impiantoIT && it?.provinciaStima ? "Risparmi circa" : "Risparmi";
     if (Math.abs(differenza) < 0.05) {
       etichetta.textContent = "Praticamente identici";
       valore.textContent = `Differenza di ${euro(Math.abs(differenza))}`;
@@ -945,6 +954,10 @@ function agganciaEventi() {
   for (const r of document.querySelectorAll('input[name="carburante"]')) {
     r.addEventListener("change", (e) => {
       stato.carburante = e.target.value;
+      // il prezzo scritto a mano vale per il carburante con cui è stato inserito
+      stato.prezzoManuale = null;
+      stato.prezzoManualeErrato = false;
+      $("prezzo-it").value = "";
       stato.italia = stato.prezziLocali[stato.carburante];
       ricaricaSlovenia();
     });

@@ -99,6 +99,13 @@ if (senzaImpianti.length > 15) {
   problemi.push(`${senzaImpianti.length}/${attesi.length} comuni senza distributori italiani: ${senzaImpianti.slice(0, 8).join("; ")}${senzaImpianti.length > 8 ? " …" : ""}`);
 }
 
+// Il tag di verifica di Google Search Console deve essere nell'HTML che finisce
+// online: se sparisse, la verifica del sito decadrebbe a ogni pubblicazione.
+const TAG_GOOGLE =
+  '<meta content="yjXk4EXRgt1ayw8GAGrjVf_44HPc2qqikiYhl3a6siw" name="google-site-verification"/>';
+const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+if (!html.includes(TAG_GOOGLE)) problemi.push("tag di verifica Google assente da public/index.html");
+
 if (problemi.length) {
   console.error("JSON non pubblicabile:");
   for (const p of problemi) console.error(` - ${p}`);

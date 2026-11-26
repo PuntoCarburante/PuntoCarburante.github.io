@@ -99,12 +99,22 @@ if (senzaImpianti.length > 15) {
   problemi.push(`${senzaImpianti.length}/${attesi.length} comuni senza distributori italiani: ${senzaImpianti.slice(0, 8).join("; ")}${senzaImpianti.length > 8 ? " …" : ""}`);
 }
 
-// Il tag di verifica di Google Search Console deve essere nell'HTML che finisce
-// online: se sparisse, la verifica del sito decadrebbe a ogni pubblicazione.
+// I codici di tracciamento devono essere nell'HTML che finisce online: se
+// sparissero, la verifica di Google decadrebbe e Cloudflare smetterebbe di
+// misurare le visite senza che nessuno se ne accorga.
+const leggiHtml = (pagina) => readFileSync(new URL(`../public/${pagina}`, import.meta.url), "utf8");
 const TAG_GOOGLE =
   '<meta content="yjXk4EXRgt1ayw8GAGrjVf_44HPc2qqikiYhl3a6siw" name="google-site-verification"/>';
-const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
-if (!html.includes(TAG_GOOGLE)) problemi.push("tag di verifica Google assente da public/index.html");
+if (!leggiHtml("index.html").includes(TAG_GOOGLE)) {
+  problemi.push("tag di verifica Google assente da public/index.html");
+}
+const BEACON_CLOUDFLARE =
+  'data-cf-beacon=\'{"token": "70a9c44a1c304a09aee95241f3a8d747"}\'';
+for (const pagina of ["index.html", "informazioni.html"]) {
+  if (!leggiHtml(pagina).includes(BEACON_CLOUDFLARE)) {
+    problemi.push(`beacon di Cloudflare Web Analytics assente da public/${pagina}`);
+  }
+}
 
 if (problemi.length) {
   console.error("JSON non pubblicabile:");

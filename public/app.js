@@ -1,0 +1,1030 @@
+// Confronto costo carburante: Italia (con sconto regionale FVG) vs Slovenia.
+
+// Contributi regionali in €/litro per area (valori in vigore, LR 14/2010).
+const SCONTI = {
+  0: { benzina: 0.39, gasolio: 0.3 },
+  1: { benzina: 0.29, gasolio: 0.2 },
+  2: { benzina: 0.22, gasolio: 0.16 },
+};
+const BONUS_IBRIDA = 0.05; // €/litro per veicoli ibridi / basse emissioni
+// Posizione di ripiego (Udine) per leggere il prezzo sloveno, che è identico
+// in tutta la Slovenia fuori autostrada: serve solo se non c'è una località.
+const POSIZIONE_RIPIEGO = { lat: 46.0635, lng: 13.2358 };
+
+const $ = (id) => document.getElementById(id);
+// token di sessione: evita che il browser riusi risposte salvate prima di un deploy
+const SESSIONE = Date.now().toString(36);
+
+const stato = {
+  comuni: [],
+  comune: null, // residenza: decide area e sconto
+  partenza: null, // da dove si parte davvero: decide la distanza
+  area: null,
+  carburante: "benzina",
+  ibrida: false,
+  prezzoManuale: null,
+  italia: null,
+  prezziRegionali: { benzina: null, gasolio: null },
+  prezziLocali: { benzina: null, gasolio: null },
+  richiestaLocale: 0,
+  slovenia: null,
+  litri: 50,
+  consumo: 15,
+  prezzoManualeErrato: false,
+  dati: null,
+  richiestaItalia: 0,
+  richiestaSlovenia: 0,
+};
+
+// ---------------------------------------------------------------- formattazione
+const num = (v, d = 2) =>
+  Number.isFinite(v)
+    ? v.toLocaleString("it-IT", { minimumFractionDigits: d, maximumFractionDigits: d })
+    : "—";
+const euro = (v, d = 2) => (Number.isFinite(v) ? `${num(v, d)} €` : "—");
+const prezzo = (v) => (Number.isFinite(v) ? `${num(v, 3)} €/l` : "—");
+
+// ---------------------------------------------------------------- distributori
+// data e ora dell'ultimo prezzo comunicato dal gestore all'Osservaprezzi
+const quando = (iso) => {
+  const d = iso ? new Date(iso) : null;
+  return d && Number.isFinite(d.getTime())
+    ? new Intl.DateTimeFormat("it-IT", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Rome" }).format(d)
+    : "";
+};
+
+// quanti giorni sono passati: un prezzo fermo da mesi va detto, non nascosto
+const giorniDa = (iso) => {
+  const d = iso ? new Date(iso) : null;
+  return d && Number.isFinite(d.getTime()) ? Math.floor((Date.now() - d.getTime()) / 86400000) : null;
+};
+const prezzoVecchio = (iso) => {
+  const g = giorniDa(iso);
+  return g !== null && g >= 30;
+};
+
+const coordinate = (i) => (Number.isFinite(i?.lat) && Number.isFinite(i?.lng) ? `${i.lat},${i.lng}` : "");
+
+function collegaMaps(elemento, impianto) {
+  const coords = coordinate(impianto);
+  elemento.hidden = !coords;
+  if (coords) {
+    elemento.href = `https://www.google.com/maps/dir/?api=1&destination=${coords}&travelmode=driving`;
+  } else {
+    elemento.removeAttribute("href");
+  }
+}
+
+// Nome del distributore, collegato a Google Maps quando ci sono le coordinate.
+function nodoNome(impianto) {
+  const coords = coordinate(impianto);
+  const nodo = coords ? document.createElement("a") : document.createTextNode(impianto?.nome || "");
+  if (coords) {
+    nodo.className = "percorso-distributore";
+    nodo.href = `https://www.google.com/maps/search/?api=1&query=${coords}`;
+    nodo.target = "_blank";
+    nodo.rel = "noreferrer";
+    nodo.textContent = impianto.nome;
+    nodo.setAttribute("aria-label", `${impianto.nome} su Google Maps`);
+  }
+  return nodo;
+}
+
+// Blocco distributore: nome in evidenza e riga di dettagli sotto.
+function riempiDistributore(blocco, impianto, dettagli) {
+  blocco.hidden = !impianto;
+  if (!impianto) return;
+  blocco.querySelector(".distributore__nome").replaceChildren(nodoNome(impianto));
+  blocco.querySelector(".distributore__meta").textContent = dettagli || "";
+}
+
+const normalizza = (s) =>
+  s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+
+// ---------------------------------------------------------------- comuni
+async function caricaComuni() {
+  const res = await fetch("./data/comuni.json");
+  const dati = await res.json();
+  stato.comuni = dati
+    .map((c) => ({ ...c, chiave: normalizza(c.nome) }))
+    .sort((a, b) => a.nome.localeCompare(b.nome, "it"));
+}
+
+function cercaEsatto(testo) {
+  const n = normalizza(testo);
+  if (!n) return null;
+  return stato.comuni.find((c) => c.chiave === n) ?? null;
+}
+
+function filtraComuni(q) {
+  const n = normalizza(q);
+  if (!n) return [];
+  const inizio = [];
+  const dentro = [];
+  for (const c of stato.comuni) {
+    if (c.chiave.startsWith(n)) inizio.push(c);
+    else if (c.chiave.includes(n)) dentro.push(c);
+  }
+  return [...inizio, ...dentro].slice(0, 8);
+}
+
+// Selettore con lista filtrata, riutilizzato per residenza e partenza.
+function creaCombo({ inputId, listId, onScegli, onTesto, completo }) {
+  const input = $(inputId);
+  const lista = $(listId);
+  const risultati = lista.parentElement;
+  let voci = [];
+  let attivo = -1;
+
+  function disegna(q) {
+    voci = filtraComuni(q);
+    attivo = -1;
+    lista.innerHTML = "";
+
+    if (!voci.length) {
+      if (!q.trim()) return chiudi();
+      const li = document.createElement("li");
+      li.className = "combo__empty";
+      li.textContent = "Nessun comune trovato";
+      lista.append(li);
+      risultati.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+      return;
+    }
+
+    voci.forEach((c, i) => {
+      const li = document.createElement("li");
+      li.id = `${listId}-opt-${i}`;
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", "false");
+      li.append(document.createTextNode(c.nome));
+      if (c.area !== null) {
+        const badge = document.createElement("span");
+        badge.textContent = `Area ${c.area}`;
+        li.append(badge);
+      }
+      li.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        scegli(c);
+      });
+      lista.append(li);
+    });
+
+    risultati.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+  }
+
+  function chiudi() {
+    risultati.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+    attivo = -1;
+  }
+
+  function evidenzia(i) {
+    if (!voci.length) return;
+    attivo = Math.max(0, Math.min(i, voci.length - 1));
+    for (const li of lista.children) li.setAttribute("aria-selected", "false");
+    const voce = lista.children[attivo];
+    if (voce) {
+      voce.setAttribute("aria-selected", "true");
+      voce.scrollIntoView({ block: "nearest" });
+      input.setAttribute("aria-activedescendant", voce.id);
+    }
+  }
+
+  function scegli(c) {
+    chiudi();
+    onScegli(c);
+    // su telefono la tastiera virtuale resta aperta finché il campo ha il focus
+    // e copre proprio le tabelle appena aggiornate: la si chiude subito.
+    if (document.activeElement === input) input.blur();
+  }
+
+  input.addEventListener("input", () => {
+    disegna(input.value);
+    onTesto?.(input.value);
+  });
+
+  // un clic seleziona tutto il testo: si scrive sopra senza cancellare a mano.
+  // Se il campo contiene già un comune valido si sovrascrive anche al secondo
+  // clic (chi apre il campo vuole cambiare luogo), altrimenti resta il cursore.
+  input.addEventListener("mousedown", (e) => {
+    const pieno = Boolean(completo?.(input.value));
+    if (document.activeElement === input && !pieno) return;
+    e.preventDefault();
+    input.focus();
+    input.select();
+  });
+
+  input.addEventListener("focus", () => {
+    input.select();
+    if (input.value.trim()) disegna(input.value);
+  });
+
+  input.addEventListener("blur", () => setTimeout(chiudi, 120));
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (risultati.hidden) disegna(input.value);
+      evidenzia(attivo + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      evidenzia(attivo - 1);
+    } else if (e.key === "Enter") {
+      if (attivo >= 0 && voci[attivo]) {
+        e.preventDefault();
+        scegli(voci[attivo]);
+      } else {
+        const esatto = cercaEsatto(input.value);
+        if (esatto) {
+          e.preventDefault();
+          scegli(esatto);
+        }
+      }
+    } else if (e.key === "Escape") {
+      chiudi();
+    }
+  });
+
+  return {
+    imposta(valore) {
+      input.value = valore;
+    },
+    svuota() {
+      input.value = "";
+    },
+    chiudi,
+  };
+}
+
+// ---------------------------------------------------------------- dati
+// Il sito è statico: i prezzi non arrivano da API interrogate in tempo reale,
+// ma da /data/prezzi.json, che GitHub Actions rigenera tre volte al giorno.
+// Serve perché MIMIT, goriva.si e GOV.SI non permettono al browser di leggerli.
+const FILE_DATI = "./data/prezzi.json";
+
+async function caricaDati() {
+  try {
+    const res = await fetch(FILE_DATI, { cache: "no-cache" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    stato.dati = await res.json();
+  } catch (e) {
+    stato.dati = { errore: e.message };
+  }
+  mostraAggiornamento();
+  render();
+  return stato.dati;
+}
+
+const datiPronti = () => (stato.dati && !stato.dati.errore ? stato.dati : null);
+
+function mostraAggiornamento() {
+  const generato = datiPronti()?.generato;
+  const data = Date.parse(generato);
+  const messaggio = Number.isFinite(data)
+    ? `Dati di confronto Italia e Slovenia preparati il ${quando(generato)}${Date.now() - data > 86400000 ? " · Dati preparati oltre 24 ore fa" : ""}`
+    : "Dati del confronto non caricati. Ricarica la pagina.";
+  const nodo = $("aggiornato");
+  nodo.textContent = messaggio;
+  nodo.hidden = false;
+}
+
+async function caricaPrezziRegionali() {
+  const dati = stato.dati ?? (await caricaDati());
+  const pronti = dati && !dati.errore ? dati : null;
+  for (const fuel of ["benzina", "gasolio"]) {
+    stato.prezziRegionali[fuel] = pronti?.italia?.[fuel] ?? {
+      errore: pronti
+        ? "Prezzi regionali assenti in questo aggiornamento."
+        : `Dati non caricati: ${dati?.errore ?? "errore di rete"}`,
+    };
+  }
+  render();
+}
+
+async function caricaPrezziLocali() {
+  const richiesta = ++stato.richiestaLocale;
+  const comune = stato.comune;
+  if (!comune) return;
+  const dati = stato.dati ?? (await caricaDati());
+  if (richiesta !== stato.richiestaLocale) return;
+  const voce = dati?.comuni?.[comune.nome] ?? null;
+  for (const fuel of ["benzina", "gasolio"]) {
+    stato.prezziLocali[fuel] = voce?.[fuel] ?? {
+      errore: dati?.errore
+        ? `Dati non caricati: ${dati.errore}`
+        : "Nessun prezzo MIMIT per questo comune. Inserisci il prezzo alla pompa nelle opzioni del calcolatore.",
+      codice: "nessun_prezzo_locale",
+    };
+  }
+  stato.italia = stato.prezziLocali[stato.carburante];
+  render();
+}
+
+// il viaggio parte dal comune scelto come partenza, se c'è; altrimenti da casa
+function localitaPartenza() {
+  return stato.partenza ?? stato.comune ?? null;
+}
+
+// Distributori italiani raggiungibili dal comune di partenza: la pipeline ha già
+// tenuto solo quelli che possono risultare convenienti su qualche combinazione
+// di litri e consumo, con km e minuti di sola andata.
+function candidatiItalia(carburante) {
+  const base = localitaPartenza();
+  if (!base) return null;
+  const voci = stato.dati?.comuni?.[base.nome]?.it?.[carburante]?.candidati;
+  if (!Array.isArray(voci) || !voci.length) return null;
+  const anagrafica = stato.dati?.impiantiIT || {};
+  const elenco = voci
+    .map((v) => {
+      const a = anagrafica[String(v.id)] || {};
+      return {
+        id: v.id,
+        nome: a.n || "Distributore",
+        indirizzo: a.i || "",
+        lat: a.lat,
+        lng: a.lng,
+        prezzo: v.p,
+        self: Boolean(v.s),
+        verifica: Boolean(v.v),
+        aggiornato: a.u || null,
+        andataKm: v.km,
+        ritornoKm: +(v.km * 2).toFixed(1),
+        andataMin: v.m,
+      };
+    })
+    .filter((v) => Number.isFinite(v.prezzo));
+  return elenco.length ? elenco : null;
+}
+
+async function caricaSlovenia() {
+  const richiesta = ++stato.richiestaSlovenia;
+  const base = localitaPartenza();
+  const conCoordinate = Boolean(base?.lat);
+  const dati = stato.dati ?? (await caricaDati());
+  if (richiesta !== stato.richiestaSlovenia) return;
+
+  const voce = conCoordinate ? dati?.comuni?.[base.nome]?.si ?? null : null;
+  if (!voce) {
+    stato.slovenia = dati?.errore
+      ? { errore: `Dati non caricati: ${dati.errore}` }
+      : {
+          benzina: dati?.slovenia?.benzina ?? null,
+          gasolio: dati?.slovenia?.gasolio ?? null,
+          impianto: null,
+          fonte: dati?.fonteSlovenia,
+        };
+    render();
+    return;
+  }
+
+  stato.slovenia = voce;
+  render();
+}
+
+// ---------------------------------------------------------------- calcolo
+function calcola() {
+  const area = stato.area;
+  const carburante = stato.carburante;
+  const it = stato.italia;
+  const si = stato.slovenia;
+
+  const scontoBase = area !== null ? SCONTI[area][carburante] : null;
+  const sconto = scontoBase === null ? null : scontoBase + (stato.ibrida ? BONUS_IBRIDA : 0);
+
+  const valido = Number.isFinite(stato.litri) && stato.litri >= 1 && stato.litri <= 200 && Number.isFinite(stato.consumo) && stato.consumo >= 3 && stato.consumo <= 40 && !stato.prezzoManualeErrato;
+
+  // ---- Italia: il distributore più conveniente, viaggio compreso.
+  // Prezzo scritto a mano > distributore migliore nel raggio > mediana del comune.
+  const candidati = Number.isFinite(stato.prezzoManuale) ? null : sconto !== null ? candidatiItalia(carburante) : null;
+  let impiantoIT = null;
+  let impiantoIT2 = null;
+  if (Number.isFinite(stato.prezzoManuale)) {
+    impiantoIT = { prezzo: stato.prezzoManuale, ritornoKm: 0, andataMin: 0, manuale: true, nome: "" };
+  } else if (candidati) {
+    const costo = (v) => {
+      const effettivo = Math.max(0, v.prezzo - sconto);
+      // senza litri/consumo validi non c'è un totale da minimizzare: si ordina per prezzo
+      return valido ? effettivo * stato.litri + (v.ritornoKm / stato.consumo) * effettivo : effettivo;
+    };
+    const migliore = (elenco) =>
+      elenco.length
+        ? elenco.reduce((a, v) => (!a || costo(v) < a._totale ? { ...v, _totale: costo(v) } : a), null)
+        : null;
+
+    const daVerificare = (v) => v.verifica || prezzoVecchio(v.aggiornato);
+    impiantoIT = migliore(candidati.filter((v) => !daVerificare(v)));
+    const dubbio = migliore(candidati.filter(daVerificare));
+    if (dubbio && (!impiantoIT || dubbio._totale < impiantoIT._totale)) {
+      impiantoIT2 = {
+        ...dubbio,
+        risparmio: impiantoIT && valido ? +(impiantoIT._totale - dubbio._totale).toFixed(2) : null,
+      };
+    }
+  }
+
+  const prezzoPompa = impiantoIT ? impiantoIT.prezzo : it?.media ?? null;
+  const prezzoEff = prezzoPompa !== null && sconto !== null ? Math.max(0, prezzoPompa - sconto) : null;
+  const soloPieno = prezzoEff !== null && (!impiantoIT || impiantoIT.manuale);
+  const costoViaggioIT =
+    valido && !soloPieno && prezzoEff !== null && Number.isFinite(impiantoIT?.ritornoKm)
+      ? (impiantoIT.ritornoKm / stato.consumo) * prezzoEff
+      : null;
+  const totaleIT = valido && prezzoEff !== null ? prezzoEff * stato.litri + (costoViaggioIT ?? 0) : null;
+
+  const prezzoSI = si ? (carburante === "gasolio" ? si.gasolio : si.benzina) : null;
+  const totaleCarburanteSI = valido && Number.isFinite(prezzoSI) ? prezzoSI * stato.litri : null;
+
+  // i km del viaggio sloveno arrivano dai dati, non più da un campo da compilare
+  const km = Number.isFinite(si?.impianto?.ritornoKm) ? si.impianto.ritornoKm : null;
+  const litriViaggio = Number.isFinite(km) && valido ? km / stato.consumo : null;
+  const costoViaggio =
+    !soloPieno && litriViaggio !== null && Number.isFinite(prezzoSI) ? litriViaggio * prezzoSI : null;
+  const totaleSI =
+    totaleCarburanteSI !== null && (soloPieno || costoViaggio !== null)
+      ? totaleCarburanteSI + (costoViaggio ?? 0)
+      : null;
+
+  return {
+    soloPieno,
+    sconto,
+    prezzoPompa,
+    prezzoEff,
+    impiantoIT: impiantoIT ? { ...impiantoIT, _totale: undefined } : null,
+    impiantoIT2: impiantoIT2 ? { ...impiantoIT2, _totale: undefined } : null,
+    costoViaggioIT,
+    totaleIT,
+    prezzoSI,
+    totaleCarburanteSI,
+    costoViaggio,
+    totaleSI,
+    km,
+    minutiSI: si?.impianto?.andataMin ?? null,
+  };
+}
+
+function descriviSoglia(c) {
+  const differenzaLitro = c.prezzoEff - c.prezzoSI;
+  const differenzaViaggio = c.costoViaggio - (c.costoViaggioIT ?? 0);
+  if (Math.abs(differenzaLitro) < 1e-9) {
+    if (Math.abs(differenzaViaggio) < 1e-9) return "Stesso prezzo al litro e stesso costo di viaggio.";
+    const paese = differenzaViaggio < 0 ? "la Slovenia" : "l’Italia";
+    return `A parità di prezzo al litro, conviene <strong>${paese}</strong>: il viaggio costa ${euro(Math.abs(differenzaViaggio))} in meno.`;
+  }
+  if (differenzaLitro > 0 && differenzaViaggio <= 0) {
+    return "Con i dati mostrati, la Slovenia conviene a ogni quantità: il carburante costa meno e il viaggio non costa di più.";
+  }
+  if (differenzaLitro < 0 && differenzaViaggio >= 0) {
+    return "Con i dati mostrati, l’Italia conviene a ogni quantità: il carburante costa meno e il viaggio non costa di più.";
+  }
+  const soglia = differenzaViaggio / differenzaLitro;
+  return `Con i dati mostrati, fare il pieno in Slovenia conviene ${differenzaLitro > 0 ? "oltre" : "sotto"} <strong>${num(soglia, 1)} litri</strong> circa.`;
+}
+
+// ---------------------------------------------------------------- rendering
+const BANDIERE = {
+  it: `<svg class="bandierina" viewBox="0 0 21 14" aria-hidden="true"><rect width="21" height="14" fill="#fff"/><rect width="7" height="14" fill="#009246"/><rect x="14" width="7" height="14" fill="#ce2b37"/><rect x=".35" y=".35" width="20.3" height="13.3" rx="1.6" fill="none" stroke="rgba(0,0,0,.18)" stroke-width=".7"/></svg>`,
+  si: `<svg class="bandierina" viewBox="0 0 21 14" aria-hidden="true"><rect width="21" height="14" fill="#fff"/><rect y="4.67" width="21" height="4.66" fill="#005da4"/><rect y="9.33" width="21" height="4.67" fill="#ed1c24"/><path d="M5.4 3.2h3.4v3.3c0 1.6-1.7 2.4-1.7 2.4S5.4 8.1 5.4 6.5Z" fill="#fff" stroke="#005da4" stroke-width=".6"/><path d="M5.9 6.4 7.1 4.7l1.2 1.7Z" fill="#005da4"/><rect x=".35" y=".35" width="20.3" height="13.3" rx="1.6" fill="none" stroke="rgba(0,0,0,.18)" stroke-width=".7"/></svg>`,
+};
+
+const NOMI_PROVINCE = { GO: "Gorizia", PN: "Pordenone", TS: "Trieste", UD: "Udine" };
+const mediaProvinciale = (sigla) => `Media provinciale di ${NOMI_PROVINCE[sigla] ?? sigla}`;
+
+let prezziUfficiali;
+const dataPrezzo = new Intl.DateTimeFormat("it-IT", { dateStyle: "long", timeZone: "UTC" });
+
+async function caricaPrezziUfficiali() {
+  prezziUfficiali = { inCaricamento: true };
+  const dati = stato.dati ?? (await caricaDati());
+  prezziUfficiali = dati?.ufficiale ?? {};
+  mostraPrezziUfficiali();
+}
+
+function mostraPrezziUfficiali() {
+  if ($("prezzi-ufficiali").hidden) return;
+  const fuel = stato.carburante;
+  const nome = fuel === "gasolio" ? "gasolio" : "benzina 95";
+  const oggi = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Ljubljana", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  const { attuale: registrato, prossimo: previsto, inCaricamento } = prezziUfficiali ?? {};
+  const periodi = [registrato, previsto].filter(Boolean);
+  const attuale = periodi.find(({ dal, finoAl }) => dal <= oggi && oggi <= finoAl);
+  const prossimo = previsto?.dal > oggi ? previsto : null;
+  $("prezzo-in-vigore").textContent = attuale
+    ? `Prezzo massimo ufficiale · ${nome} fuori autostrada: ${prezzo(attuale[fuel])}, fino al ${dataPrezzo.format(new Date(attuale.finoAl))} incluso.`
+    : inCaricamento ? "Verifica del prezzo ufficiale in corso…" : "Prezzo e scadenza da verificare su GOV.SI.";
+  $("prezzo-prossimo").hidden = !prossimo;
+  $("prezzo-prossimo").textContent = prossimo
+    ? `Prossimo prezzo ufficiale: ${prezzo(prossimo[fuel])}, dal ${dataPrezzo.format(new Date(prossimo.dal))} al ${dataPrezzo.format(new Date(prossimo.finoAl))} incluso.`
+    : "";
+  $("stima-gemini").hidden = Boolean(prossimo);
+  $("domanda-gemini").value = `Per la prossima settimana, il prezzo massimo di ${nome} fuori autostrada in Slovenia potrebbe salire, scendere o restare stabile? Usa dati di mercato recenti e verificabili. Inizia con «Stima non ufficiale» e spiega il motivo in parole semplici. Indica una fascia in €/l solo se hai quotazioni recenti del carburante all’ingrosso e puoi motivarla. Se hai solo il prezzo del petrolio, presentalo come un indizio indiretto: evita valori del greggio, percentuali e cifre in €/l. Se gli indizi sono troppo deboli, scrivi «Dati insufficienti per fare una previsione». Rispondi in italiano, in massimo due frasi e 45 parole. Poi aggiungi su una riga separata il link diretto alla fonte e la data dei dati, esclusi dal conteggio. Non inventare fonti o date.`;
+}
+
+function render() {
+  const c = calcola();
+  for (const [id, ok] of [["litri", Number.isFinite(stato.litri)], ["consumo", Number.isFinite(stato.consumo)], ["prezzo-it", !stato.prezzoManualeErrato]]) {
+    $(id).setAttribute("aria-invalid", String(!ok));
+  }
+  const it = stato.italia;
+  const si = stato.slovenia;
+  const base = localitaPartenza();
+
+  // Una tabella per carburante: media FVG, il tuo comune scontato, Slovenia.
+  for (const fuel of ["benzina", "gasolio"]) {
+    const reg = stato.prezziRegionali[fuel];
+    const loc = stato.prezziLocali[fuel];
+    const sconto = stato.area !== null ? SCONTI[stato.area][fuel] + (stato.ibrida ? BONUS_IBRIDA : 0) : null;
+    const manuale = fuel === stato.carburante && Number.isFinite(stato.prezzoManuale);
+    const baseLocale = manuale ? stato.prezzoManuale : Number.isFinite(loc?.media) ? loc.media : null;
+    const fonteLocale = manuale ? "Prezzo inserito" : loc?.provinciaStima ? mediaProvinciale(loc.provinciaStima) : "";
+    const finale = baseLocale !== null && sconto !== null ? Math.max(0, baseLocale - sconto) : null;
+    const valoreReg = Number.isFinite(reg?.media) ? reg.media : null;
+    const valoreSI = Number.isFinite(si?.[fuel]) ? si[fuel] : null;
+
+    $("fvg-" + fuel).textContent = valoreReg !== null ? prezzo(valoreReg) : reg?.errore ? "Non disponibile" : "Caricamento…";
+    $("si-" + fuel).textContent = valoreSI !== null ? prezzo(valoreSI) : si?.errore ? "Non disponibile" : "Caricamento…";
+
+    const rigaTua = $("riga-tua-" + fuel);
+    rigaTua.hidden = !stato.comune;
+    $("tua-comune-" + fuel).textContent = stato.comune ? stato.comune.nome : "Il tuo comune";
+    $("tua-nota-" + fuel).textContent =
+      [fonteLocale, sconto === null ? "" : `Area ${stato.area} − ${prezzo(sconto)}${stato.ibrida ? " · ibrida" : ""}`].filter(Boolean).join(" · ");
+    $("tua-" + fuel).textContent =
+      finale !== null ? prezzo(finale) : loc?.codice === "nessun_prezzo_locale" ? "Nessun prezzo locale" : loc?.errore ? "Non disponibile" : stato.comune ? "…" : "—";
+
+    // badge con il risparmio della riga più economica rispetto alla seconda
+    for (const riga of $("fvg-" + fuel).closest("table").querySelectorAll(".prezzi-riga")) {
+      const badge = riga.querySelector(".prezzi-badge");
+      if (badge) badge.hidden = true;
+    }
+    const ordinate = [
+      [$("fvg-" + fuel).closest("tr"), valoreReg],
+      [rigaTua, rigaTua.hidden ? null : finale],
+      [$("si-" + fuel).closest("tr"), valoreSI],
+    ]
+      .filter(([, v]) => Number.isFinite(v))
+      .sort((a, b) => a[1] - b[1]);
+
+    // solo con tre voci a confronto: sulla sola media regionale il risparmio non sarebbe reale
+    if (ordinate.length >= 3) {
+      const risparmio = ordinate[1][1] - ordinate[0][1];
+      const badge = ordinate[0][0].querySelector(".prezzi-badge");
+      if (badge && risparmio >= 0.001) {
+        badge.textContent = `− ${num(risparmio, 3)} €/l`;
+        badge.hidden = false;
+      }
+    }
+  }
+
+  const quantita = Number.isFinite(stato.litri)
+    ? `${num(stato.litri, 0)} ${stato.litri === 1 ? "litro" : "litri"} di ${stato.carburante}`
+    : "—";
+
+  // ---- Italia
+  $("it-pompa").textContent = prezzo(c.prezzoPompa);
+  $("it-sconto").textContent =
+    c.sconto === null ? "—" : `− ${prezzo(c.sconto)}${stato.ibrida ? " (ibrida)" : ""}`;
+  $("it-eff").textContent = prezzo(c.prezzoEff);
+  $("it-carburante").textContent = euro(
+    c.totaleIT === null ? null : c.totaleIT - (Number.isFinite(c.costoViaggioIT) ? c.costoViaggioIT : 0),
+  );
+  $("it-viaggio").textContent = c.impiantoIT && !c.impiantoIT.manuale
+    ? (c.impiantoIT.ritornoKm > 0 ? `${num(c.impiantoIT.ritornoKm, 0)} km` : "Nessun viaggio")
+    : "—";
+  $("it-minuti").textContent = c.impiantoIT
+    ? (c.impiantoIT.ritornoKm > 0 ? `${num(c.impiantoIT.andataMin, 0)} min` : "—")
+    : "—";
+  $("it-costo-viaggio").textContent = euro(c.costoViaggioIT);
+  $("it-litri").textContent = Number.isFinite(stato.litri) ? `per ${quantita}` : quantita;
+  $("it-totale").textContent = euro(c.totaleIT);
+  $("it-viaggio-incluso").hidden = !Number.isFinite(c.totaleIT) || (!c.soloPieno && !(c.costoViaggioIT > 0));
+  $("it-viaggio-incluso").textContent = c.soloPieno ? "Viaggio escluso per entrambi" : "Viaggio incluso";
+
+  const notaIT = $("it-nota");
+  const sceltoIT = c.impiantoIT && !c.impiantoIT.manuale ? c.impiantoIT : null;
+  const aggiornatoIT = quando(sceltoIT?.aggiornato);
+  riempiDistributore(
+    $("it-distributore"),
+    sceltoIT,
+    sceltoIT
+      ? [
+        sceltoIT.indirizzo,
+        `${num(sceltoIT.andataKm, 1)} km all’andata`,
+        `${num(sceltoIT.andataMin, 0)} min`,
+        sceltoIT.self ? "self service" : "",
+        aggiornatoIT ? `prezzo aggiornato il ${aggiornatoIT}${prezzoVecchio(sceltoIT.aggiornato) ? " (oltre un mese fa)" : ""}` : "",
+      ].filter(Boolean).join(" · ")
+      : "",
+  );
+  if (c.impiantoIT?.manuale) {
+    notaIT.textContent = "Prezzo alla pompa inserito da te.";
+  } else if (c.impiantoIT) {
+    notaIT.textContent = "";
+  } else if (it?.provinciaStima) {
+    notaIT.textContent = `Prezzo stimato. ${mediaProvinciale(it.provinciaStima)}: ${prezzo(it.media)}.`;
+  } else if (it?.errore) {
+    notaIT.textContent = `${it.errore} Puoi anche scrivere il prezzo a mano.`;
+  } else if (it) {
+    notaIT.textContent = `Mediana di ${it.impianti} impianti nel comune${it.self ? " (self service)" : ""}: ${prezzo(it.media)}.`;
+  } else {
+    notaIT.textContent = "";
+  }
+  collegaMaps($("it-maps"), c.impiantoIT?.manuale ? null : c.impiantoIT);
+
+  // Prezzo alternativo da verificare prima di partire.
+  const secondo = c.impiantoIT2;
+  const aggiornato2 = quando(secondo?.aggiornato);
+  riempiDistributore(
+    $("it-alternativa"),
+    secondo,
+    secondo
+      ? [
+        secondo.indirizzo,
+        `${num(secondo.andataKm, 1)} km all’andata`,
+        `${num(secondo.andataMin, 0)} min`,
+        `${prezzo(secondo.prezzo)}${aggiornato2 ? ` aggiornato il ${aggiornato2}${prezzoVecchio(secondo.aggiornato) ? " (oltre un mese fa)" : ""}` : ""}`,
+        secondo.verifica ? "oltre il 15% sotto il riferimento provinciale" : "",
+        Number.isFinite(secondo.risparmio)
+          ? `costerebbe ${euro(secondo.risparmio)} in meno, ma solo se il prezzo fosse confermato`
+          : "",
+      ].filter(Boolean).join(" · ")
+      : "",
+  );
+  collegaMaps($("it-alternativa-maps"), secondo || null);
+
+  // ---- Slovenia
+  $("si-prezzo").textContent = prezzo(c.prezzoSI);
+  $("si-eff").textContent = prezzo(c.prezzoSI);
+  $("si-carburante").textContent = euro(c.totaleCarburanteSI);
+  $("si-viaggio").textContent = Number.isFinite(c.km) ? `${num(c.km, 0)} km` : "—";
+  $("si-minuti").textContent = Number.isFinite(c.minutiSI) ? `${num(c.minutiSI, 0)} min` : "—";
+  $("si-costo-viaggio").textContent = euro(c.costoViaggio);
+  $("si-totale").textContent = euro(c.totaleSI);
+  $("si-viaggio-incluso").hidden = !Number.isFinite(c.totaleSI) || (!c.soloPieno && !(c.costoViaggio > 0));
+  $("si-viaggio-incluso").textContent = c.soloPieno ? "Viaggio escluso per entrambi" : "Viaggio incluso";
+
+  const impianto = si?.impianto;
+  const percorso = impianto && base && Number.isFinite(base.lat) && Number.isFinite(base.lng);
+  const dettagliSI = percorso
+    ? [
+      impianto.indirizzo,
+      Number.isFinite(impianto.andataKm)
+        ? `${num(impianto.andataKm, 1)} km all’andata${impianto.stima ? " (stima)" : ""}`
+        : "",
+      Number.isFinite(impianto.andataMin) ? `${num(impianto.andataMin, 0)} min` : "",
+    ].filter(Boolean).join(" · ")
+    : "";
+  const senzaDistanza = base && !percorso && !Number.isFinite(base.lat)
+    ? "Distanza non disponibile per questo comune."
+    : "";
+
+  const notaSI = $("si-nota");
+  if (si?.errore) notaSI.textContent = si.errore;
+  else notaSI.textContent = percorso ? "" : senzaDistanza;
+
+  riempiDistributore($("si-distributore"), percorso ? impianto : null, dettagliSI);
+  collegaMaps($("si-maps"), impianto);
+
+  // ---- verdetto
+  const v = $("verdetto");
+  const etichetta = v.querySelector(".verdict__label");
+  const valore = v.querySelector(".verdict__value");
+  let vincitore = null;
+  v.className = "verdict";
+
+  const senzaScelte = !stato.comune && stato.prezzoManuale === null;
+
+  if (!Number.isFinite(stato.litri) || !Number.isFinite(stato.consumo) || stato.prezzoManualeErrato) {
+    etichetta.textContent = "Controlla i valori";
+    valore.textContent = "Correggi i campi evidenziati";
+    v.classList.add("verdict--pari");
+  } else if (senzaScelte) {
+    etichetta.textContent = "Per iniziare";
+    valore.textContent = "Scrivi il tuo comune";
+    v.classList.add("verdict--pari");
+  } else if (c.totaleIT === null && c.totaleSI === null) {
+    const errore = it?.errore || si?.errore;
+    if (errore) {
+      etichetta.textContent = "Dati non disponibili";
+      valore.textContent = "Controlla il comune o scrivi il prezzo";
+      v.classList.add("verdict--pari");
+    } else {
+      etichetta.textContent = "In attesa dei dati";
+      valore.textContent = "Sto recuperando i prezzi…";
+    }
+  } else if (c.totaleSI === null) {
+    if (!si) {
+      etichetta.textContent = "In attesa dei dati";
+      valore.textContent = "Sto recuperando il prezzo sloveno…";
+    } else if (si.errore || !Number.isFinite(c.prezzoSI)) {
+      etichetta.textContent = "Slovenia non disponibile";
+      valore.textContent = "Confronto non possibile";
+      v.classList.add("verdict--pari");
+    } else {
+      // il prezzo sloveno c'è ma il distributore non ha il percorso: niente verdetto
+      etichetta.textContent = "Manca il percorso";
+      valore.textContent = "Distributore sloveno non disponibile";
+      v.classList.add("verdict--pari");
+    }
+  } else if (c.totaleIT === null) {
+    etichetta.textContent = "Manca il prezzo italiano";
+    valore.textContent = "Scrivilo o scegli il comune";
+    v.classList.add("verdict--pari");
+  } else {
+    const differenza = c.totaleIT - c.totaleSI;
+    const risparmio = it?.provinciaStima && !Number.isFinite(stato.prezzoManuale) ? "Risparmi circa" : "Risparmi";
+    if (Math.abs(differenza) < 0.05) {
+      etichetta.textContent = "Praticamente identici";
+      valore.textContent = `Differenza di ${euro(Math.abs(differenza))}`;
+      v.classList.add("verdict--pari");
+    } else if (differenza > 0) {
+      etichetta.textContent = "Conviene la Slovenia";
+      valore.textContent = `${risparmio} ${euro(differenza)}`;
+      vincitore = "si";
+    } else {
+      etichetta.textContent = "Conviene l'Italia";
+      valore.textContent = `${risparmio} ${euro(-differenza)}`;
+      vincitore = "it";
+    }
+  }
+
+  if (vincitore) v.classList.add(`verdict--${vincitore}`);
+  const bandiera = $("verdetto-bandiera");
+  bandiera.hidden = vincitore === null;
+  bandiera.innerHTML = vincitore ? BANDIERE[vincitore] : "";
+
+  const primo = vincitore ?? "it";
+  for (const prefisso of ["riga"]) {
+    const elemento = $(`${prefisso}-${primo}`);
+    const elenco = elemento.parentElement;
+    if (elenco.firstElementChild !== elemento) elenco.prepend(elemento);
+  }
+
+  const notaConfronto = $("verdetto-solo-pieno");
+  notaConfronto.hidden = !c.soloPieno || !Number.isFinite(c.totaleIT) || !Number.isFinite(c.totaleSI);
+  notaConfronto.textContent = vincitore ? "Risparmio sul pieno" : "Confronto sul pieno";
+
+  // ---- barre
+  const barre = $("barre");
+  if (c.totaleIT !== null && c.totaleSI !== null) {
+    barre.hidden = false;
+    const massimo = Math.max(c.totaleIT, c.totaleSI);
+    $("barra-it").style.width = `${(c.totaleIT / massimo) * 100}%`;
+    $("barra-si").style.width = `${(c.totaleSI / massimo) * 100}%`;
+    $("barra-it-cifra").textContent = euro(c.totaleIT);
+    $("barra-si-cifra").textContent = euro(c.totaleSI);
+  } else {
+    barre.hidden = true;
+  }
+
+  // ---- punto di pareggio
+  const be = $("breakeven");
+  const sogliaRisultato = $("soglia-risultato");
+  $("prezzi-ufficiali").hidden = vincitore !== "si";
+  if (vincitore === "si" && !prezziUfficiali) void caricaPrezziUfficiali();
+  mostraPrezziUfficiali();
+  const mostraSoglia = !c.soloPieno && c.totaleIT !== null && c.totaleSI !== null;
+  be.hidden = !mostraSoglia && vincitore !== "si";
+  $("soglia-titolo").textContent = mostraSoglia ? "Quando conviene fare il pieno in Slovenia?" : "Prezzi ufficiali in Slovenia";
+  sogliaRisultato.hidden = !mostraSoglia;
+  if (mostraSoglia) sogliaRisultato.innerHTML = descriviSoglia(c);
+
+  aggiornaHint();
+}
+
+function aggiornaHint() {
+  const c = stato.comune;
+
+  const hintComune = $("hint-comune");
+  if (c && stato.area !== null) {
+    hintComune.textContent = `${c.nome} · Area ${stato.area} — sconto ${prezzo(SCONTI[stato.area][stato.carburante])} sulla ${stato.carburante === "gasolio" ? "gasolio" : "benzina"}.`;
+    hintComune.className = "hint hint--ok";
+
+  } else {
+    hintComune.textContent = "Scegli il tuo comune per applicare lo sconto della tua area.";
+    hintComune.className = "hint";
+  }
+
+  const hintPartenza = $("hint-partenza");
+  if (stato.partenza && c && stato.partenza.istat !== c.istat) {
+    hintPartenza.textContent = `Parto da ${stato.partenza.nome}: distanza e distributore calcolati da lì. Lo sconto resta quello di ${c.nome}.`;
+    hintPartenza.className = "hint hint--ok";
+  } else if (stato.partenza) {
+    hintPartenza.textContent = "Parto dal comune di residenza.";
+    hintPartenza.className = "hint";
+  } else {
+    hintPartenza.textContent =
+      "Se parti da un altro posto, scrivilo qui: ricalcolo il distributore sloveno più vicino a quella località.";
+    hintPartenza.className = "hint";
+  }
+
+  const hintPrezzo = $("hint-prezzo");
+  if (stato.prezzoManualeErrato) {
+    hintPrezzo.textContent = "Prezzo fuori intervallo: usa un valore fra 0,50 e 3,50 €/l.";
+    hintPrezzo.className = "hint hint--warn";
+  } else if (stato.prezzoManuale !== null) {
+    hintPrezzo.textContent = "Stai usando il prezzo che hai inserito.";
+    hintPrezzo.className = "hint";
+  } else if (stato.italia?.media) {
+    const riferimento = stato.italia.provinciaStima ? mediaProvinciale(stato.italia.provinciaStima) : "Mediana del comune";
+    hintPrezzo.textContent = `${riferimento}: ${prezzo(stato.italia.media)}. Lascia vuoto per usare il confronto automatico.`;
+    hintPrezzo.className = "hint hint--ok";
+  } else if (stato.italia?.errore) {
+    hintPrezzo.textContent = "Prezzo non disponibile: scrivi il prezzo alla pompa.";
+    hintPrezzo.className = "hint hint--warn";
+  } else {
+    hintPrezzo.textContent = "Lascia vuoto per usare il confronto automatico.";
+    hintPrezzo.className = "hint";
+  }
+
+}
+
+// ---------------------------------------------------------------- eventi
+async function ricarica() {
+  ++stato.richiestaItalia;
+  ++stato.richiestaSlovenia;
+  stato.italia = null;
+  stato.slovenia = null;
+  render();
+  await Promise.all([caricaPrezziLocali(), caricaSlovenia(), caricaPrezziRegionali()]);
+  render();
+}
+
+async function ricaricaSlovenia() {
+  ++stato.richiestaSlovenia;
+  stato.slovenia = null;
+  render();
+  await caricaSlovenia();
+  render();
+}
+
+let comboResidenza;
+let comboPartenza;
+
+function scegliResidenza(c) {
+  stato.comune = c;
+  ++stato.richiestaLocale;
+  stato.prezziLocali = { benzina: null, gasolio: null };
+  comboResidenza.imposta(c.nome);
+
+  stato.area = c.area;
+
+  // la partenza torna al comune di residenza
+  stato.partenza = c;
+  comboPartenza.imposta(c.nome);
+  $("partenza").disabled = false;
+
+  stato.prezzoManuale = null;
+  stato.prezzoManualeErrato = false;
+  $("prezzo-it").value = "";
+
+  ricarica();
+}
+
+function scegliPartenza(c) {
+  stato.partenza = c;
+  comboPartenza.imposta(c.nome);
+  ricaricaSlovenia();
+}
+
+function agganciaEventi() {
+  comboResidenza = creaCombo({
+    inputId: "comune",
+    listId: "suggerimenti",
+    completo: (v) => Boolean(cercaEsatto(v)),
+    onScegli: scegliResidenza,
+    onTesto: (testo) => {
+      const esatto = cercaEsatto(testo);
+      if (esatto) {
+        if (stato.comune?.istat !== esatto.istat) scegliResidenza(esatto);
+        return;
+      }
+      if (stato.comune) {
+        ++stato.richiestaItalia;
+        ++stato.richiestaSlovenia;
+        stato.italia = null;
+        stato.slovenia = null;
+        stato.comune = null;
+        stato.area = null;
+        stato.partenza = null;
+        comboPartenza.svuota();
+        $("partenza").disabled = true;
+        ++stato.richiestaLocale;
+        stato.prezziLocali = { benzina: null, gasolio: null };
+        render();
+      }
+    },
+  });
+
+  comboPartenza = creaCombo({
+    inputId: "partenza",
+    listId: "suggerimenti-partenza",
+    completo: (v) => Boolean(cercaEsatto(v)),
+    onScegli: scegliPartenza,
+    onTesto: (testo) => {
+      const esatto = cercaEsatto(testo);
+      if (esatto) {
+        if (stato.partenza?.istat !== esatto.istat) scegliPartenza(esatto);
+        return;
+      }
+      // campo svuotato o testo non riconosciuto: si torna a partire da casa
+      if (stato.partenza !== null) {
+        stato.partenza = null;
+        ricaricaSlovenia();
+      }
+    },
+  });
+
+  for (const r of document.querySelectorAll('input[name="carburante"]')) {
+    r.addEventListener("change", (e) => {
+      stato.carburante = e.target.value;
+      stato.italia = stato.prezziLocali[stato.carburante];
+      ricaricaSlovenia();
+    });
+  }
+
+  $("ibrida").addEventListener("change", (e) => {
+    stato.ibrida = e.target.checked;
+    render();
+  });
+
+  $("prezzo-it").addEventListener("input", (e) => {
+    const v = e.target.valueAsNumber;
+    stato.prezzoManualeErrato = e.target.validity.badInput || (e.target.value.trim() !== "" && (!Number.isFinite(v) || v < 0.5 || v > 3.5));
+    stato.prezzoManuale = e.target.value.trim() === "" || stato.prezzoManualeErrato ? null : v;
+    render();
+  });
+
+  $("litri").addEventListener("input", (e) => {
+    const v = e.target.valueAsNumber;
+    stato.litri = Number.isFinite(v) && v >= 1 && v <= 200 ? v : NaN;
+    render();
+  });
+
+  $("consumo").addEventListener("input", (e) => {
+    const v = e.target.valueAsNumber;
+    stato.consumo = Number.isFinite(v) && v >= 3 && v <= 40 ? v : NaN;
+    render();
+  });
+
+  $("form").addEventListener("submit", (e) => e.preventDefault());
+}
+
+// ---------------------------------------------------------------- avvio
+async function avvia() {
+  agganciaEventi();
+  try {
+    await caricaComuni();
+  } catch {
+    $("hint-comune").textContent = "Elenco comuni non disponibile.";
+  }
+  render();
+  await caricaDati();
+  await Promise.all([caricaSlovenia(), caricaPrezziRegionali()]);
+  render();
+}
+
+$("apri-gemini").addEventListener("click", async () => {
+  const statoCopia = $("esito-copia-gemini");
+  try {
+    await navigator.clipboard.writeText($("domanda-gemini").value);
+    statoCopia.textContent = "Domanda copiata. Incollala in Gemini.";
+  } catch {
+    statoCopia.textContent = "Copia la domanda dal campo di testo e incollala in Gemini.";
+  }
+});
+
+avvia();
+
+// Un piccolo rimbalzo quando si raggiunge il fondo della pagina.
+const contenuto = document.querySelector("main");
+const movimentoRidotto = window.matchMedia("(prefers-reduced-motion: reduce)");
+let eraInFondo = false;
+let ultimoRimbalzo = -Infinity;
+window.addEventListener("scroll", () => {
+  const limite = document.documentElement.scrollHeight - window.innerHeight;
+  // Ignora la variazione di pochi pixel prodotta dal rimbalzo stesso.
+  const inFondo = limite > 2 && window.scrollY >= limite - (eraInFondo ? 8 : 2);
+  const adesso = performance.now();
+  if (inFondo && !eraInFondo && !movimentoRidotto.matches && adesso - ultimoRimbalzo >= 700) {
+    ultimoRimbalzo = adesso;
+    contenuto.classList.add("rimbalzo-fine");
+    window.setTimeout(() => contenuto.classList.remove("rimbalzo-fine"), 520);
+  }
+  eraInFondo = inFondo;
+}, { passive: true });
+
+// Il sito è installabile come app: registra il service worker che tiene una
+// copia della pagina per l'uso senza rete. I prezzi restano online.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  });
+}

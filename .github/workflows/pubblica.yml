@@ -1,0 +1,69 @@
+name: Aggiorna i prezzi e pubblica su GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5,11,17 * * *"
+  workflow_dispatch:
+    inputs:
+      primo_deploy:
+        description: "Primo deploy: se le fonti non rispondono pubblica il JSON incluso nel repository"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  pubblica:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rigenera i dati
+        id: dati
+        continue-on-error: true
+        run: node scripts/aggiorna-dati.mjs
+
+      - name: Controlla che il JSON sia completo
+        run: node scripts/verifica-dati.mjs
+
+      # Nessun ripiego automatico: un aggiornamento fallito non deve mai rimettere
+      # online prezzi più vecchi di quelli già pubblicati. Il JSON incluso nel
+      # repository si pubblica solo se il PRIMO deploy è richiesto a mano.
+      - name: Dati non aggiornati
+        if: ${{ steps.dati.outcome == 'failure' && !(github.event_name == 'workflow_dispatch' && github.event.inputs.primo_deploy == 'true') }}
+        run: |
+          echo "::error::Rigenerazione dei dati fallita: non pubblico. Resta online l'ultima pubblicazione riuscita."
+          echo "Per il primissimo deploy, rilancia a mano il workflow mettendo la spunta a «primo_deploy»."
+          exit 1
+
+      - name: Primo deploy richiesto a mano
+        if: ${{ steps.dati.outcome == 'failure' && github.event_name == 'workflow_dispatch' && github.event.inputs.primo_deploy == 'true' }}
+        run: |
+          echo "Primo deploy esplicito: pubblico il JSON incluso nel repository, il sito non esiste ancora."
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+      - id: deployment
+        uses: actions/deploy-pages@v4

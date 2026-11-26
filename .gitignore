@@ -1,0 +1,12 @@
+# dipendenze e build
+node_modules/
+.wrangler/
+dist/
+
+# roba di lavoro locale (non fa parte del sito)
+.incoming/
+.backup-*/
+*.log
+
+# allegati della chat (zip e spiegazione sono distribuiti a parte)
+artifacts/

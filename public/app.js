@@ -489,7 +489,10 @@ function descriviSoglia(c) {
     return "Con i dati mostrati, l’Italia conviene a ogni quantità: il carburante costa meno e il viaggio non costa di più.";
   }
   const soglia = differenzaViaggio / differenzaLitro;
-  return `Con i dati mostrati, fare il pieno in Slovenia conviene ${differenzaLitro > 0 ? "oltre" : "sotto"} <strong>${num(soglia, 1)} litri</strong> circa.`;
+  // È una quantità di carburante, non un risparmio in euro: le due cifre
+  // possono somigliarsi, quindi il testo dice esplicitamente che è in litri.
+  const verso = differenzaLitro > 0 ? "oltre" : "sotto";
+  return `Con i dati mostrati, la soglia di convenienza è di <strong>${num(soglia, 1)} litri</strong>: ${verso} quella quantità conviene ${differenzaLitro > 0 ? "la Slovenia" : "l’Italia"}.`;
 }
 
 // ---------------------------------------------------------------- rendering

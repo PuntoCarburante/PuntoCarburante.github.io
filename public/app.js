@@ -504,34 +504,54 @@ const BANDIERE = {
 const NOMI_PROVINCE = { GO: "Gorizia", PN: "Pordenone", TS: "Trieste", UD: "Udine" };
 const mediaProvinciale = (sigla) => `Media provinciale di ${NOMI_PROVINCE[sigla] ?? sigla}`;
 
-let prezziUfficiali;
 const dataPrezzo = new Intl.DateTimeFormat("it-IT", { dateStyle: "long", timeZone: "UTC" });
+const dataSlovenia = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Europe/Ljubljana", year: "numeric", month: "2-digit", day: "2-digit",
+});
 
-async function caricaPrezziUfficiali() {
-  prezziUfficiali = { inCaricamento: true };
-  const dati = stato.dati ?? (await caricaDati());
-  prezziUfficiali = dati?.ufficiale ?? {};
-  mostraPrezziUfficiali();
+function giornoSuccessivo(giorno) {
+  const data = new Date(giorno);
+  data.setUTCDate(data.getUTCDate() + 1);
+  return data;
 }
 
-function mostraPrezziUfficiali() {
-  if ($("prezzi-ufficiali").hidden) return;
+function mostraPrezziUfficiali(c) {
   const fuel = stato.carburante;
   const nome = fuel === "gasolio" ? "gasolio" : "benzina 95";
-  const oggi = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Ljubljana", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  const { attuale: registrato, prossimo: previsto, inCaricamento } = prezziUfficiali ?? {};
+  const oggi = dataSlovenia.format(new Date());
+  const domani = giornoSuccessivo(oggi).toISOString().slice(0, 10);
+  const { attuale: registrato, prossimo: previsto } = stato.dati?.ufficiale ?? {};
   const periodi = [registrato, previsto].filter(Boolean);
   const attuale = periodi.find(({ dal, finoAl }) => dal <= oggi && oggi <= finoAl);
-  const prossimo = previsto?.dal > oggi ? previsto : null;
+  const prossimo = periodi.find(({ dal }) => dal > oggi);
+  const fine = (prossimo ?? attuale)?.finoAl;
+  const dataStima = fine ? giornoSuccessivo(fine) : null;
+
+  const prezzoCalcolo = $("prezzo-nel-calcolo");
+  const coincideConPrezzoUfficiale = Number.isFinite(attuale?.[fuel])
+    && prezzo(c.prezzoSI) === prezzo(attuale[fuel]);
+  prezzoCalcolo.hidden = !Number.isFinite(c.prezzoSI) || coincideConPrezzoUfficiale;
+  prezzoCalcolo.textContent = prezzoCalcolo.hidden ? ""
+    : `Nel calcolo di oggi: ${prezzo(c.prezzoSI)} alla pompa in Slovenia.`;
   $("prezzo-in-vigore").textContent = attuale
-    ? `Prezzo massimo ufficiale · ${nome} fuori autostrada: ${prezzo(attuale[fuel])}, fino al ${dataPrezzo.format(new Date(attuale.finoAl))} incluso.`
-    : inCaricamento ? "Verifica del prezzo ufficiale in corso…" : "Prezzo e scadenza da verificare su GOV.SI.";
-  $("prezzo-prossimo").hidden = !prossimo;
-  $("prezzo-prossimo").textContent = prossimo
-    ? `Prossimo prezzo ufficiale: ${prezzo(prossimo[fuel])}, dal ${dataPrezzo.format(new Date(prossimo.dal))} al ${dataPrezzo.format(new Date(prossimo.finoAl))} incluso.`
-    : "";
-  $("stima-gemini").hidden = Boolean(prossimo);
-  $("domanda-gemini").value = `Per la prossima settimana, il prezzo massimo di ${nome} fuori autostrada in Slovenia potrebbe salire, scendere o restare stabile? Usa dati di mercato recenti e verificabili. Inizia con «Stima non ufficiale» e spiega il motivo in parole semplici. Indica una fascia in €/l solo se hai quotazioni recenti del carburante all’ingrosso e puoi motivarla. Se hai solo il prezzo del petrolio, presentalo come un indizio indiretto: evita valori del greggio, percentuali e cifre in €/l. Se gli indizi sono troppo deboli, scrivi «Dati insufficienti per fare una previsione». Rispondi in italiano, in massimo due frasi e 45 parole. Poi aggiungi su una riga separata il link diretto alla fonte e la data dei dati, esclusi dal conteggio. Non inventare fonti o date.`;
+    ? `Oggi il prezzo massimo ${fuel === "gasolio" ? "del gasolio" : "della benzina 95"} fuori autostrada è ${prezzo(attuale[fuel])}.`
+    : stato.dati ? "Verifica il prezzo massimo di oggi su GOV.SI." : "Caricamento dei prezzi ufficiali…";
+
+  const avviso = $("prezzo-prossimo");
+  avviso.hidden = !prossimo;
+  avviso.textContent = "";
+  if (prossimo) {
+    const da = prossimo.dal === domani ? "Da domani" : `Dal ${dataPrezzo.format(new Date(prossimo.dal))}`;
+    const differenza = Number.isFinite(attuale?.[fuel])
+      ? Math.round((prossimo[fuel] - attuale[fuel]) * 1000)
+      : null;
+    const variazione = differenza === null ? ""
+      : differenza === 0 ? " (invariato)"
+      : ` (${differenza > 0 ? "sale" : "scende"} di ${(Math.abs(differenza) / 10).toLocaleString("it-IT")} cent/l)`;
+    avviso.textContent = `${da} il prezzo massimo sarà ${prezzo(prossimo[fuel])}${variazione}, fino al ${dataPrezzo.format(new Date(prossimo.finoAl))} incluso.`;
+  }
+
+  $("domanda-gemini").value = `Per il periodo che inizia ${dataStima ? "il " + dataPrezzo.format(dataStima) : "dopo la scadenza dell’ultimo prezzo ufficiale pubblicato"}, il prezzo massimo di ${nome} fuori autostrada in Slovenia salirà, scenderà o resterà stabile? Controlla prima GOV.SI: se il prezzo è ufficiale, indica prezzo e date di validità. Altrimenti inizia con «Stima non ufficiale» e motiva la direzione con quotazioni recenti del carburante all’ingrosso e cambio EUR/USD. Usa il greggio solo come indizio indiretto. Se le fonti non bastano, scrivi «Dati insufficienti per fare una previsione». Rispondi in italiano in massimo due frasi e 45 parole, senza titoli né elenchi. Aggiungi su un’unica riga separata al massimo due link diretti con le date dei dati, esclusi dal conteggio.`;
 }
 
 function render() {
@@ -797,13 +817,9 @@ function render() {
   }
 
   // ---- punto di pareggio
-  const be = $("breakeven");
   const sogliaRisultato = $("soglia-risultato");
-  $("prezzi-ufficiali").hidden = vincitore !== "si";
-  if (vincitore === "si" && !prezziUfficiali) void caricaPrezziUfficiali();
-  mostraPrezziUfficiali();
+  mostraPrezziUfficiali(c);
   const mostraSoglia = !c.soloPieno && c.totaleIT !== null && c.totaleSI !== null;
-  be.hidden = !mostraSoglia && vincitore !== "si";
   $("soglia-titolo").textContent = mostraSoglia ? "Quando conviene fare il pieno in Slovenia?" : "Prezzi ufficiali in Slovenia";
   sogliaRisultato.hidden = !mostraSoglia;
   if (mostraSoglia) sogliaRisultato.innerHTML = descriviSoglia(c);

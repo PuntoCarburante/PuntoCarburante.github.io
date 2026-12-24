@@ -1,15 +1,15 @@
 // Web app statica: ultima copia di pagine e prezzi disponibile offline.
 const BASE = new URL(self.registration.scope);
 const PREFISSO = `puntocarburante:${BASE.pathname}:`;
-const CACHE = `${PREFISSO}66`;
+const CACHE = `${PREFISSO}67`;
 const PREZZI = new URL("./data/prezzi.json", BASE).pathname;
 
 const GUSCIO = [
   "./",
   "./informazioni.html",
-  "./menu.js?v=66",
-  "./styles.css?v=66",
-  "./app.js?v=66",
+  "./menu.js?v=67",
+  "./styles.css?v=67",
+  "./app.js?v=67",
   "./data/comuni.json",
   "./data/prezzi.json",
   "./manifest.webmanifest",

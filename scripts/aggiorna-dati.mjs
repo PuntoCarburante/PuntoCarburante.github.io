@@ -125,6 +125,7 @@ async function datiItalia() {
   log(`MIMIT: ${benzinaImpianti.length} impianti benzina, ${gasolioImpianti.length} gasolio`);
   const impianti = impiantiDaMimit(benzinaImpianti, gasolioImpianti);
   log(`MIMIT: ${impianti.length} impianti con coordinate e almeno un prezzo`);
+  if (!impianti.length) throw new Error("MIMIT: nessun impianto con coordinate e prezzi validi");
 
   const perChiave = new Map(); // "NOME|PR" -> { benzina: [], gasolio: [] }
   const perProvincia = new Map(); // "PR" -> { benzina: [], gasolio: [] }
@@ -161,7 +162,7 @@ async function datiItalia() {
       let voce = proprio ? sintesi(proprio[carburante], "Osservaprezzi carburanti — MIMIT") : null;
       if (voce) daComune++;
       else if (provinciale) {
-        voce = sintesi(provinciale[carburante], `MIMIT — media aritmetica provinciale (${c.prov})`, {
+        voce = sintesi(provinciale[carburante], `MIMIT — mediana provinciale (${c.prov})`, {
           provinciaStima: c.prov,
         });
         if (voce) daProvincia++;
@@ -185,8 +186,8 @@ async function datiItalia() {
 
   return {
     regionale: {
-      benzina: sintesi(regionale.benzina, "MIMIT — media aritmetica FVG"),
-      gasolio: sintesi(regionale.gasolio, "MIMIT — media aritmetica FVG"),
+      benzina: sintesi(regionale.benzina, "MIMIT — mediana FVG"),
+      gasolio: sintesi(regionale.gasolio, "MIMIT — mediana FVG"),
     },
     perComune,
     comuni,
@@ -212,7 +213,6 @@ function impiantiDaMimit(benzinaImpianti, gasolioImpianti) {
       if (!perId.has(imp.id)) {
         perId.set(imp.id, {
           n: imp.name || "Distributore",
-          b: imp.brand || "",
           i: imp.address || "",
           lat: +lat.toFixed(5),
           lng: +lng.toFixed(5),
@@ -390,6 +390,7 @@ async function stazioniSlovenia() {
   const benzina = conPrezzi.filter((s) => Number.isFinite(s.benzina)).length;
   const gasolio = conPrezzi.filter((s) => Number.isFinite(s.gasolio)).length;
   log(`goriva.si: ${stazioni.size} impianti scaricati, ${conPrezzi.length} con prezzi validi (${benzina} benzina, ${gasolio} gasolio)`);
+  if (!conPrezzi.length) throw new Error("goriva.si: nessun impianto sloveno con prezzi validi");
   return conPrezzi;
 }
 
@@ -442,9 +443,14 @@ function frontiera(vicini, carburante) {
 // l'unione dei vincitori su litri × consumo, più il più vicino e il più
 // economico nel raggio stradale. Il sito sceglie poi il minimo esatto.
 async function sloveniaPerComune(comuni, stazioni) {
+  const prezziBenzina = stazioni.map((s) => s.benzina).filter(Number.isFinite);
+  const prezziGasolio = stazioni.map((s) => s.gasolio).filter(Number.isFinite);
+  if (!prezziBenzina.length || !prezziGasolio.length) {
+    throw new Error("goriva.si: manca il prezzo benzina o gasolio");
+  }
   const mediana = {
-    benzina: +median(stazioni.map((s) => s.benzina).filter(Number.isFinite)).toFixed(3),
-    gasolio: +median(stazioni.map((s) => s.gasolio).filter(Number.isFinite)).toFixed(3),
+    benzina: +median(prezziBenzina).toFixed(3),
+    gasolio: +median(prezziGasolio).toFixed(3),
   };
 
   const risultati = new Map();

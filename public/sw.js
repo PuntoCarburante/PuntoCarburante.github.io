@@ -1,15 +1,15 @@
 // Web app statica: ultima copia di pagine e prezzi disponibile offline.
 const BASE = new URL(self.registration.scope);
 const PREFISSO = `puntocarburante:${BASE.pathname}:`;
-const CACHE = `${PREFISSO}67`;
+const CACHE = `${PREFISSO}68`;
 const PREZZI = new URL("./data/prezzi.json", BASE).pathname;
 
 const GUSCIO = [
   "./",
   "./informazioni.html",
-  "./menu.js?v=67",
-  "./styles.css?v=67",
-  "./app.js?v=67",
+  "./menu.js?v=68",
+  "./styles.css?v=68",
+  "./app.js?v=68",
   "./data/comuni.json",
   "./data/prezzi.json",
   "./manifest.webmanifest",
@@ -37,6 +37,7 @@ self.addEventListener("install", (evento) => {
 self.addEventListener("activate", (evento) => {
   evento.waitUntil((async () => {
     const chiavi = await caches.keys();
+    // Cancella anche le vecchie copie dell'epoca in cui il sito si chiamava PienoFVG.
     await Promise.all(chiavi.filter((chiave) =>
       chiave !== CACHE && (chiave.startsWith(PREFISSO) ||
         chiave.startsWith(`pienofvg:${BASE.pathname}:`) ||

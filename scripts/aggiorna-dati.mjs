@@ -1,9 +1,9 @@
 // Prepara public/data/prezzi.json per il sito statico su GitHub Pages.
 //
-// Perché esiste: MIMIT, goriva.si e GOV.SI non mandano header CORS, quindi il
-// browser non può leggerli. Questo script gira in GitHub Actions (dove il CORS
-// non esiste), calcola i numeri una volta e li scrive in un file che il sito
-// legge dallo stesso origin.
+// Perché esiste: MIMIT e goriva.si non mandano header CORS, quindi il browser
+// non può leggerli. Questo script gira in GitHub Actions (dove il CORS non
+// esiste), calcola i numeri una volta e li scrive in un file che il sito legge
+// dallo stesso origin.
 //
 // Uso: node scripts/aggiorna-dati.mjs [--prova]
 //   --prova  non scrive il file, stampa solo un riepilogo
@@ -14,13 +14,11 @@ import path from "node:path";
 const MIMIT_AREA = "https://carburanti.mise.gov.it/ospzApi/search/area";
 const GORIVA_SEARCH = "https://goriva.si/api/v1/search/";
 const OSRM = "https://router.project-osrm.org/table/v1/driving/";
-const GOV_SI = "https://www.gov.si/teme/cene-naftnih-derivatov/";
 const UA = "puntocarburante-dati/1.0 (+https://github.com/)";
 const REGIONE_FVG = 15;
 const FATTORE_STIMA = 1.4;
 const CENTRO_FVG = { lat: 46.09, lng: 13.08 };
 const RAGGIO_SI = 250000;
-const CANDIDATI = 20;
 const CONCORRENZA = 5;
 const USCITA = path.join("public", "data", "prezzi.json");
 
@@ -34,6 +32,13 @@ const VELOCITA_STIMA = 60; // km/h usati solo quando OSRM non risponde
 // Sotto questa frazione della mediana provinciale il prezzo MIMIT è trattato come
 // da verificare: resta in tabella come secondo risultato, non come consiglio.
 const SOGLIA_SOSPETTO = 0.85;
+
+// Slovenia: dal 16 dicembre 2026 i prezzi sono liberi, ogni distributore ha il
+// suo. Stessa logica dell'Italia: per ogni comune una shortlist di impianti.
+const RAGGIO_ARIA_SI = 150000; // aria, solo per scremare prima di chiedere la strada
+const RAGGIO_STRADA_SI = 120; // km di sola andata
+const SALVATI_SI = 5;
+const SOGLIA_SOSPETTO_SI = 0.85;
 
 // stessi valori del sito (app.js): devono restare allineati
 const SCONTI = {
@@ -374,10 +379,17 @@ async function stazioniSlovenia() {
     url = data.next || null;
   }
   const valido = (v) => Number.isFinite(v) && v > 0.5 && v < 3.5;
-  const conPrezzi = [...stazioni.values()].filter(
-    (s) => valido(s.prices?.["95"]) || valido(s.prices?.["dizel"]),
-  );
-  log(`goriva.si: ${stazioni.size} impianti scaricati, ${conPrezzi.length} con prezzi validi`);
+  const conPrezzi = [...stazioni.values()]
+    .filter((s) => valido(s.prices?.["95"]) || valido(s.prices?.["dizel"]))
+    .map((s) => ({
+      ...s,
+      // stesse chiavi degli impianti italiani, così la shortlist riusa la stessa logica
+      benzina: valido(s.prices?.["95"]) ? s.prices["95"] : null,
+      gasolio: valido(s.prices?.["dizel"]) ? s.prices["dizel"] : null,
+    }));
+  const benzina = conPrezzi.filter((s) => Number.isFinite(s.benzina)).length;
+  const gasolio = conPrezzi.filter((s) => Number.isFinite(s.gasolio)).length;
+  log(`goriva.si: ${stazioni.size} impianti scaricati, ${conPrezzi.length} con prezzi validi (${benzina} benzina, ${gasolio} gasolio)`);
   return conPrezzi;
 }
 
@@ -425,70 +437,144 @@ function frontiera(vicini, carburante) {
   return out.slice(0, 25);
 }
 
+// Slovenia: dal 16 dicembre 2026 i prezzi sono liberi, ogni distributore ha il
+// suo. Per ogni comune si salva una shortlist di impianti (come per l'Italia):
+// l'unione dei vincitori su litri × consumo, più il più vicino e il più
+// economico nel raggio stradale. Il sito sceglie poi il minimo esatto.
 async function sloveniaPerComune(comuni, stazioni) {
-  const valido = (v) => Number.isFinite(v) && v > 0.5 && v < 3.5;
   const mediana = {
-    benzina: +median(stazioni.map((s) => s.prices["95"]).filter(valido)).toFixed(3),
-    gasolio: +median(stazioni.map((s) => s.prices["dizel"]).filter(valido)).toFixed(3),
+    benzina: +median(stazioni.map((s) => s.benzina).filter(Number.isFinite)).toFixed(3),
+    gasolio: +median(stazioni.map((s) => s.gasolio).filter(Number.isFinite)).toFixed(3),
   };
 
-  // Il feed non dichiara una categoria strada. Escludi i marcatori noti
-  // e pubblica comunque il prezzo della pompa scelta, non la mediana.
-  const stradali = stazioni.filter((s) =>
-    valido(s.prices["95"]) && valido(s.prices.dizel) &&
-    !/\b(?:AC|AVTOCEST\w*|AUTOCEST\w*|MOTORWAY|HITRA CESTA)\b/i.test(
-      [s.name, s.address, s.direction].join(" "),
-    ),
-  );
-  if (!stradali.length) throw new Error("Nessun impianto sloveno compatibile");
   const risultati = new Map();
+  const usati = new Map();
   let stima = 0;
-  let coda = [...comuni];
+  let senzaCandidati = 0;
+  const coda = [...comuni];
   let fatti = 0;
 
   async function uno(c) {
-    const vicini = [...stradali]
+    const vicini = stazioni
       .map((s) => ({ s, aria: distanzaAria(c, s) }))
-      .sort((a, b) => a.aria - b.aria)
-      .slice(0, CANDIDATI);
-
-    let scelto = vicini[0].s;
-    let andata = (vicini[0].aria / 1000) * FATTORE_STIMA;
-    let minuti = (andata / VELOCITA_STIMA) * 60;
-    let approssimata = true;
-    try {
-      const tratte = await distanzeStrada(c, vicini.map((v) => v.s));
-      const buoni = tratte
-        .map((t, i) => ({ ...t, i }))
-        .filter(({ d }) => Number.isFinite(d) && d > 0);
-      if (buoni.length === vicini.length) {
-        const best = buoni.reduce((a, b) => (a.d <= b.d ? a : b));
-        scelto = vicini[best.i].s;
-        andata = best.d / 1000;
-        minuti = Number.isFinite(best.t) ? best.t / 60 : (andata / VELOCITA_STIMA) * 60;
-        approssimata = false;
-      }
-    } catch {
-      /* resta la stima in linea d'aria */
+      .filter((v) => v.aria <= RAGGIO_ARIA_SI)
+      .sort((a, b) => a.aria - b.aria);
+    if (!vicini.length) {
+      senzaCandidati++;
+      return;
     }
+
+    // solo i punti non dominati (più lontano e più caro non conviene mai), più
+    // il più vicino e il più economico per ciascun carburante
+    const daMisurare = new Map();
+    for (const carburante of ["benzina", "gasolio"]) {
+      for (const v of frontiera(vicini, carburante)) daMisurare.set(v.s.pk, v.s);
+      const disponibili = vicini.filter((v) => Number.isFinite(v.s[carburante]));
+      // i più vicini in linea d'aria: in montagna la strada più corta non è
+      // sempre quella dell'impianto più vicino a volo d'uccello
+      for (const v of disponibili.slice(0, 8)) daMisurare.set(v.s.pk, v.s);
+      if (disponibili.length) {
+        const economico = disponibili.reduce((a, b) => (b.s[carburante] < a.s[carburante] ? b : a));
+        daMisurare.set(economico.s.pk, economico.s);
+      }
+    }
+    const destinazioni = [...daMisurare.values()].slice(0, 60);
+    if (!destinazioni.length) {
+      senzaCandidati++;
+      return;
+    }
+
+    let tratte = null;
+    try {
+      tratte = await distanzeStrada(c, destinazioni);
+    } catch (e) {
+      log(`Slovenia: ${c.nome} senza strada (${e.message})`);
+    }
+    const approssimata = tratte === null;
     if (approssimata) stima++;
 
-    risultati.set(c.nome, {
-      benzina: scelto.prices["95"],
-      gasolio: scelto.prices.dizel,
-      impianto: {
-        nome: scelto.name,
-        indirizzo: [scelto.address, scelto.zip_code, scelto.direction].filter(Boolean).join(", "),
-        andataKm: +andata.toFixed(1),
-        ritornoKm: +(andata * 2).toFixed(1),
-        andataMin: Math.max(1, Math.round(minuti)),
-        ariaKm: +(vicini[0].aria / 1000).toFixed(1),
-        lat: +scelto.lat.toFixed(5),
-        lng: +scelto.lng.toFixed(5),
-        stima: approssimata,
-      },
-      fonte: "goriva.si (prezzi dell’impianto) · distanze OSRM",
-    });
+    const misurati = tratte
+      ? destinazioni
+          .map((s, i) => ({
+            s,
+            km: (tratte[i]?.d ?? NaN) / 1000,
+            min: (tratte[i]?.t ?? NaN) / 60,
+            stima: !Number.isFinite(tratte[i]?.t),
+          }))
+          .filter((v) => Number.isFinite(v.km) && v.km > 0 && v.km <= RAGGIO_STRADA_SI)
+      : [];
+
+    const uscita = {};
+    for (const carburante of ["benzina", "gasolio"]) {
+      let disponibili;
+      if (approssimata) {
+        // OSRM non risponde: si ripiega sul più vicino in linea d'aria, con stima dichiarata
+        const vicino = vicini.find((v) => Number.isFinite(v.s[carburante]));
+        if (!vicino) continue;
+        const km = Math.max(0.1, (vicino.aria / 1000) * FATTORE_STIMA);
+        disponibili = [{ s: vicino.s, km, min: (km / VELOCITA_STIMA) * 60, stima: true }];
+      } else {
+        disponibili = misurati.filter((v) => Number.isFinite(v.s[carburante]));
+      }
+      if (!disponibili.length) continue;
+
+      // unione dei vincitori su litri × consumo (la Slovenia non ha sconto)
+      const scelti = new Set();
+      for (const litri of GRIGLIA_LITRI) {
+        for (const consumo of GRIGLIA_CONSUMI) {
+          let migliore = null;
+          for (const v of disponibili) {
+            const totale = v.s[carburante] * (litri + (2 * v.km) / consumo);
+            if (!migliore || totale < migliore.totale) migliore = { totale, v };
+          }
+          if (migliore) scelti.add(migliore.v.s.pk);
+        }
+      }
+      // reti di sicurezza: il più vicino e il più economico nel raggio
+      scelti.add(disponibili.reduce((a, b) => (a.km <= b.km ? a : b)).s.pk);
+      scelti.add(disponibili.reduce((a, b) => (a.s[carburante] <= b.s[carburante] ? a : b)).s.pk);
+
+      // prezzi molto sotto la mediana nazionale: restano come riserva, ma non
+      // diventano il consiglio se c'è un'alternativa credibile
+      const sospetto = (v) => v.s[carburante] < mediana[carburante] * SOGLIA_SOSPETTO_SI;
+      const perId = new Map(disponibili.map((v) => [v.s.pk, v]));
+      const miglioreDi = (elenco) =>
+        elenco.length ? elenco.reduce((a, b) => (a.s[carburante] <= b.s[carburante] ? a : b)) : null;
+      const obbligatori = [
+        miglioreDi(disponibili.filter((v) => !sospetto(v))),
+        miglioreDi(disponibili.filter((v) => sospetto(v))),
+      ]
+        .filter(Boolean)
+        .map((v) => perId.get(v.s.pk));
+      const resto = [...scelti]
+        .map((id) => perId.get(id))
+        .filter(Boolean)
+        .sort((a, b) => a.s[carburante] - b.s[carburante] || a.km - b.km);
+      const visti = new Set();
+      const sceltiFinali = [];
+      for (const v of [...obbligatori, ...resto]) {
+        if (visti.has(v.s.pk)) continue;
+        visti.add(v.s.pk);
+        sceltiFinali.push(v);
+        if (sceltiFinali.length >= SALVATI_SI) break;
+      }
+
+      const candidati = sceltiFinali.map((v) => {
+        usati.set(v.s.pk, v.s);
+        return {
+          id: v.s.pk,
+          p: v.s[carburante],
+          km: Math.max(0.1, +v.km.toFixed(1)),
+          m: Math.max(1, Math.round(Number.isFinite(v.min) ? v.min : (v.km / VELOCITA_STIMA) * 60)),
+          v: sospetto(v) ? 1 : 0,
+          stima: v.stima ? 1 : 0,
+        };
+      });
+      if (candidati.length) uscita[carburante] = { candidati };
+    }
+
+    if (Object.keys(uscita).length) risultati.set(c.nome, uscita);
+    else senzaCandidati++;
   }
 
   await Promise.all(
@@ -501,60 +587,16 @@ async function sloveniaPerComune(comuni, stazioni) {
       }
     }),
   );
-  log(`Slovenia: ${comuni.length} comuni, ${stima} con distanza stimata`);
-  return { mediana, risultati, stima };
-}
-
-// ---------------------------------------------------------------- GOV.SI
-const dataSlovena = new Intl.DateTimeFormat("en-CA", {
-  timeZone: "Europe/Ljubljana",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-});
-const dataIso = (anno, mese, giorno) => `${anno}-${String(mese).padStart(2, "0")}-${String(giorno).padStart(2, "0")}`;
-
-async function prezziUfficiali() {
-  const res = await prendi(GOV_SI, {}, 12000);
-  if (!res.ok) throw new Error(`GOV.SI HTTP ${res.status}`);
-  const html = await res.text();
-  const risultati = [];
-  for (const tabella of html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
-    if (!/NMB\s*95/i.test(tabella[1]) || !/dizel/i.test(tabella[1])) continue;
-    for (const riga of tabella[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
-      const celle = [...riga[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((cella) =>
-        cella[1].replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/g, " ").trim(),
-      );
-      if (celle.length !== 3) continue;
-      const date = celle[0].match(/^od\s+(\d{1,2})\.\s*(\d{1,2})\.\s*(?:(\d{4})\s*)?do\s+(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})$/i);
-      if (!date || !celle.slice(1).every((cella) => /^\d+,\d{3}$/.test(cella))) continue;
-      const [, g1, m1, a1, g2, m2, a2] = date;
-      risultati.push({
-        dal: dataIso(a1 ?? (+m1 > +m2 ? +a2 - 1 : a2), m1, g1),
-        finoAl: dataIso(a2, m2, g2),
-        benzina: Number(celle[1].replace(",", ".")),
-        gasolio: Number(celle[2].replace(",", ".")),
-      });
-    }
-  }
-  if (!risultati.length) throw new Error("Tabella GOV.SI non riconosciuta");
-  const oggi = dataSlovena.format(new Date());
-  return {
-    attuale: risultati.find(({ dal, finoAl }) => dal <= oggi && oggi <= finoAl) ?? null,
-    prossimo: risultati.filter(({ dal }) => dal > oggi).sort((a, b) => a.dal.localeCompare(b.dal))[0] ?? null,
-  };
+  log(`Slovenia: ${risultati.size} comuni con distributori, ${usati.size} impianti usati, ${stima} con distanza stimata, ${senzaCandidati} senza candidati`);
+  return { mediana, risultati, usati, stima };
 }
 
 // ---------------------------------------------------------------- main
 async function main() {
   const { regionale, perComune, comuni, impianti, medianeProvinciali } = await datiItalia();
   const stazioni = await stazioniSlovenia();
-  const { mediana, risultati: siPerComune, stima } = await sloveniaPerComune(comuni, stazioni);
+  const { mediana, risultati: siPerComune, usati: usatiSI, stima } = await sloveniaPerComune(comuni, stazioni);
   const { risultati: itPerComune, usati } = await italiaPerComune(comuni, impianti, medianeProvinciali);
-  const ufficiale = await prezziUfficiali().catch((e) => {
-    log(`GOV.SI non disponibile: ${e.message}`);
-    return { attuale: null, prossimo: null };
-  });
 
   const comuniUscita = {};
   for (const c of comuni) {
@@ -571,22 +613,32 @@ async function main() {
   const impiantiIT = {};
   for (const [id, s] of usati) impiantiIT[id] = { n: s.n, i: s.i, lat: s.lat, lng: s.lng, u: s.u };
 
+  const impiantiSI = {};
+  for (const [id, s] of usatiSI) {
+    impiantiSI[id] = {
+      n: s.name,
+      i: [s.address, s.zip_code, s.direction].filter(Boolean).join(", "),
+      lat: +s.lat.toFixed(5),
+      lng: +s.lng.toFixed(5),
+    };
+  }
+
   const uscita = {
     generato: new Date().toISOString(),
     fonteItalia: "Osservaprezzi carburanti — MIMIT (dati aperti) · distanze e tempi OSRM",
-    fonteSlovenia: "goriva.si — rilevazione degli impianti",
+    fonteSlovenia: "goriva.si — portale ufficiale dei prezzi carburanti della Repubblica di Slovenia · distanze e tempi OSRM",
     fonteDistanze: "OSRM (router.project-osrm.org); stima in linea d'aria ×1,4 se non disponibile",
     italia: regionale,
     slovenia: { ...mediana, stazioni: stazioni.length, comuniConStima: stima },
-    ufficiale,
     impiantiIT,
+    impiantiSI,
     comuni: comuniUscita,
   };
 
   const json = JSON.stringify(uscita);
   log(`File pronto: ${(json.length / 1024).toFixed(0)} KB, ${comuni.length} comuni`);
   log(`Regionale: benzina ${regionale.benzina?.media} (${regionale.benzina?.impianti} impianti), gasolio ${regionale.gasolio?.media}`);
-  log(`Slovenia: benzina ${mediana.benzina}, gasolio ${mediana.gasolio}; ufficiale ${ufficiale.attuale ? `${ufficiale.attuale.benzina}/${ufficiale.attuale.gasolio} fino al ${ufficiale.attuale.finoAl}` : "non disponibile"}`);
+  log(`Slovenia: mediana impianti benzina ${mediana.benzina}, gasolio ${mediana.gasolio}; ${usatiSI.size} impianti in shortlist`);
 
   if (prova) return;
   await fs.mkdir(path.dirname(USCITA), { recursive: true });

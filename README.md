@@ -98,7 +98,8 @@ Non servono dipendenze npm né secret. Se la rigenerazione dei dati fallisce, il
 | `scripts/verifica-dati.mjs` | Controlli prima della pubblicazione |
 | `scripts/build-data.mjs` | Genera `public/data/comuni.json` da Regione FVG (aree di sconto), elenco ISTAT dei comuni e coordinate (Wikipedia, con ripiego su MIMIT) |
 | `README.md` | Questo file |
-| `SPIEGAZIONE.md` | Documento tecnico completo sul funzionamento del sito e sulla sua storia; la sezione 40 racconta l'unione delle due linee nella v67 |
+| `SPIEGAZIONE.md` | Documento tecnico storico del progetto fino alla v66 |
+| `AGGIORNAMENTO-v67.md` | Cosa c'era su GitHub, cosa è stato unito nella v67 e come funziona la pubblicazione |
 | `LICENZA-ICONE.md` | Licenza MIT delle icone Fluent Emoji |
 | `CHANGELOG_V9.md` | Archivio storico delle modifiche della v9 |
 

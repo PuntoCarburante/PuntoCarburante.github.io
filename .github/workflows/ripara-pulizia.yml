@@ -1,0 +1,28 @@
+name: Applica pulizia una tantum
+on:
+  push:
+    paths:
+      - scripts/applica-pulizia.mjs
+permissions:
+  contents: write
+jobs:
+  applica:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Applica le modifiche
+        run: node scripts/applica-pulizia.mjs
+      - name: Commit e push
+        run: |
+          git config user.name "PuntoCarburante"
+          git config user.email "PuntoCarburante@gmail.com"
+          rm scripts/applica-pulizia.mjs .github/workflows/ripara-pulizia.yml
+          git add -A
+          git commit -m "Revisione codice: pulizia CSS, controlli errori e testi"
+          git push
